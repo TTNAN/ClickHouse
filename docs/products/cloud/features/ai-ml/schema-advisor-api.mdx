@@ -54,12 +54,14 @@ flowchart TD
     Mode{"finalization.mode"}
     Promote["Copy the table, full table rebuild only"]
     Apply["Apply the SQL from the latest GET"]
+    Materialize["Materialize existing data"]
     Cleanup["Drop the sandbox tables"]
 
     Start --> Plan --> Review --> Bench --> Mode
     Review --> Mode
     Mode -->|"cutover (full table rebuild)"| Promote --> Apply
     Mode -->|"in_place (ALTER TABLE)"| Apply
+    Apply -->|"adds an index or a projection"| Materialize --> Cleanup
     Apply --> Cleanup
 ```
 
@@ -183,21 +185,23 @@ See [Generate a Schema Advisor plan](/products/cloud/api-reference/schema-adviso
 Generating a plan takes a little while, so poll the plan until its status tells you what to do next:
 
 ```shell
-while true; do
-  BODY=$(curl -sS --user "$KEY_ID:$KEY_SECRET" "$SA/plans/$PLAN_ID") || break
+for attempt in $(seq 1 120); do
+  BODY=$(curl -sS --user "$KEY_ID:$KEY_SECRET" "$SA/plans/$PLAN_ID")
   STATUS=$(printf '%s' "$BODY" | jq -r '.result.status // empty')
   echo "${STATUS:-NO_STATUS}"
   case "$STATUS" in
+    planning)
+      sleep 5
+      ;;
     ready|plan_waiting_for_approval|plan_failed|cancelled|dismissed)
       printf '%s\n' "$BODY" | jq '.result | {status, title, errorMessage, errorCode, unresolvedIssues, support}'
       break
       ;;
-    "")
+    *)
       printf '%s\n' "$BODY"
       break
       ;;
   esac
-  sleep 5
 done
 ```
 
@@ -210,7 +214,8 @@ done
 | `cancelled` | Plan generation was cancelled. Start a new plan. |
 | `dismissed` | Someone dismissed the plan, for example in the console. Start a new plan if you still want the change. |
 
-If the loop prints `NO_STATUS`, the response was an error rather than a plan; the loop prints the full response body and stops so you can inspect `error`, and `issues` if a field was invalid.
+The loop only keeps polling while the status is `planning`, and it checks at most 120 times, five seconds apart. If the plan is still `planning` after about 10 minutes, the loop stops, so check the plan again later.
+If the loop prints `NO_STATUS`, the response was an error rather than a plan. The loop prints the full response body and stops, so you can inspect `error`, and `issues` if a field was invalid.
 
 Once the plan is generated, `recommendedSchema` shows the proposed table definition.
 The `support` field tells you up front whether this plan can be benchmarked and deployed. If either is `false`, its `reasons` explain why, so you'll know before a later call fails.
@@ -271,18 +276,28 @@ fi
 You'll get a `202` once the run has started. Then poll the benchmark until it finishes:
 
 ```shell
-while [ -n "$BENCHMARK_ID" ]; do
+for attempt in $(seq 1 120); do
+  [ -n "$BENCHMARK_ID" ] || break
   BODY=$(curl -sS --user "$KEY_ID:$KEY_SECRET" \
-    "$SA/plans/$PLAN_ID/benchmarks/$BENCHMARK_ID") || break
+    "$SA/plans/$PLAN_ID/benchmarks/$BENCHMARK_ID")
   STATUS=$(printf '%s' "$BODY" | jq -r '.result.status // empty')
   echo "${STATUS:-NO_STATUS}"
   case "$STATUS" in
-    completed|failed|cancelled) break ;;
-    "") printf '%s\n' "$BODY"; break ;;
+    queued|creating_ephemeral_service|extracting_workload|materializing_data|tables_ready|running)
+      sleep 5
+      ;;
+    completed|failed|cancelled)
+      break
+      ;;
+    *)
+      printf '%s\n' "$BODY"
+      break
+      ;;
   esac
-  sleep 5
 done
 ```
+
+The loop keeps polling only while the benchmark is in a running state, and it checks at most 120 times, five seconds apart.
 
 When the status is `completed`, `summaries` compares the two schemas side by side: latency, rows read, bytes read, and whether the queries returned the same results.
 If the run `failed`, `errorMessage` explains why. You can start a new run after a failure or a cancellation, but not after a run has completed.
@@ -382,15 +397,23 @@ The call returns as soon as ClickHouse has queued the work. To follow progress, 
 If it fails, `materialization.error` has the most recent reason.
 
 ```shell
-while true; do
-  BODY=$(curl -sS --user "$KEY_ID:$KEY_SECRET" "$SA/plans/$PLAN_ID/finalization") || break
+for attempt in $(seq 1 120); do
+  BODY=$(curl -sS --user "$KEY_ID:$KEY_SECRET" "$SA/plans/$PLAN_ID/finalization")
   STATUS=$(printf '%s' "$BODY" | jq -r '.result.materialization.status // empty')
   echo "${STATUS:-NO_STATUS}"
   case "$STATUS" in
-    complete|failed) break ;;
-    "") printf '%s\n' "$BODY"; break ;;
+    not_started|running)
+      sleep 5
+      ;;
+    complete|failed)
+      printf '%s\n' "$BODY" | jq '.result.materialization'
+      break
+      ;;
+    *)
+      printf '%s\n' "$BODY"
+      break
+      ;;
   esac
-  sleep 5
 done
 ```
 
