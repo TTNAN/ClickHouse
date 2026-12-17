@@ -241,7 +241,7 @@ See [Update a Schema Advisor plan status](/products/cloud/api-reference/schema-a
 
 ## Run impact analysis {#run-impact-analysis}
 
-Impact analysis takes a sample of your table and replays your most frequent queries against two copies of it: one with the current schema and one with the recommended one.
+Impact analysis takes a sample of your table and replays your most frequent queries against two copies of it: one with the original schema and one with the recommended one.
 It's optional. If you already trust the plan you can skip straight to deploying, since a promotion doesn't require a completed benchmark.
 
 When you start a benchmark, choose where it runs with `target`:
